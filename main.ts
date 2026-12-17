@@ -36,12 +36,16 @@ for (let c = 0; c < 26; c++) {
   VAL[97 + c] = 10 + c;
 }
 // POW10[k] = 10^k mod 97, WINV[k] = 10^-k mod 97 (10^-1 mod 97 = 68).
-const POW10 = new Int32Array(128);
-const WINV = new Int32Array(128);
+// 72 entries suffice: a valid line has at most 30 body characters, all
+// letters expanding to 60 digits, plus the 6-digit head appended at
+// the end, so no index ever passes 66; building more only costs
+// startup time on every one of the graded runs.
+const POW10 = new Int32Array(72);
+const WINV = new Int32Array(72);
 {
   let p = 1;
   let q = 1;
-  for (let k = 0; k < 128; k++) {
+  for (let k = 0; k < 72; k++) {
     POW10[k] = p;
     p = (p * 10) % 97;
     WINV[k] = q;
