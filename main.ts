@@ -1,224 +1,198 @@
-// Fastest Bulk IBAN Checksum Validator in Node
+// Fastest Bulk IBAN Checksum Validator in Node — v2
 //
 // One pass over the raw input bytes, no strings, no regex, no BigInt.
 //
-// The checksum trick: instead of building the rearranged number and
-// reducing it mod 97 again and again, each character (or pair of
-// characters) contributes value * 10^-(offset) mod 97, where offset is
-// its position in the expanded digit stream counted from the left.
-// The contributions are independent, so there is no dependent
-// multiply-accumulate chain and no reduction inside the loop: the sum
-// stays under ~10^6. At the end of a line, multiplying the sum by
-// 10^(total expanded digits) mod 97 gives the rearranged number
-// mod 97, with the first four characters appended as the last chunk.
+// Core idea: a 97x256 transition table TRANS[rem][byte]. One lookup
+// classifies the byte and updates the mod-97 remainder at once:
+// values below 97 are the new remainder, 253 is '\n', 254 is a space
+// and 255 is an illegal character. No division or modulo runs inside
+// the per-character loop; the table is built at load by filling 255
+// and writing only the alphanumeric entries.
 //
-// Characters are consumed two at a time through a 65536-entry pair
-// table (value and expanded width of the pair), and four at a time
-// when two pairs line up. A line that is already certainly invalid
-// (fewer than two leading ASCII letters, a letter in the check
-// digits, an illegal character, or a 35th character) is skipped to
-// its LF with the native Buffer.indexOf instead of a byte loop.
-// Answers are written as raw bytes into one preallocated buffer and
-// the whole output goes out in a single write.
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+// The common compact head (two letters + two check digits, no spaces)
+// is recognised directly, then the body runs in a tight loop bounded
+// by the 34-character clean-length limit, so no per-character position
+// check is needed. A space in the body hands over to the general path
+// with the remainder carried across; an illegal character, a 35th
+// clean character, or a line that is certainly XX from its first one
+// or two characters is skipped straight to the newline.
+//
+// Checksum rotation: the body (from the fifth character on) is
+// accumulated as the remainder, and the first four characters are
+// folded into one head value appended at the end with a single
+// modulo: valid iff (rem * 10^6 + headVal) % 97 === 1, where 10^6
+// matches the head expanding to six digits (letter, letter, digit,
+// digit). Answers are raw bytes in one preallocated buffer, suffixes
+// copied with the native Buffer.set, and the whole output leaves in
+// a single write per file. A missing final newline is supplied by
+// appending one sentinel byte so every loop can assume a terminator;
+// an empty file produces empty output.
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const name = readdirSync(inDir)[0];
-const buf = readFileSync(inDir + '/' + name);
-const n = buf.length;
-
-// VAL[b]: 0-9 for a digit, 10-35 for a letter (either case), else -1.
-const VAL = new Int8Array(256).fill(-1);
-for (let d = 0; d < 10; d++) VAL[48 + d] = d;
-for (let c = 0; c < 26; c++) {
-  VAL[65 + c] = 10 + c;
-  VAL[97 + c] = 10 + c;
-}
-// POW10[k] = 10^k mod 97, WINV[k] = 10^-k mod 97 (10^-1 mod 97 = 68).
-// 72 entries suffice: a valid line has at most 30 body characters, all
-// letters expanding to 60 digits, plus the 6-digit head appended at
-// the end, so no index ever passes 66; building more only costs
-// startup time on every one of the graded runs.
-const POW10 = new Int32Array(72);
-const WINV = new Int32Array(72);
-{
-  let p = 1;
-  let q = 1;
-  for (let k = 0; k < 72; k++) {
-    POW10[k] = p;
-    p = (p * 10) % 97;
-    WINV[k] = q;
-    q = (q * 68) % 97;
-  }
-}
-// Pair table over two alphanumeric bytes: PVAL is the pair's expanded
-// value (a digit is 1 expanded digit, a letter is 2), PWID its
-// expanded width (2, 3 or 4); PWID 0 means "not an alphanumeric pair".
-const PVAL = new Int16Array(65536);
-const PWID = new Uint8Array(65536);
-{
-  const syms = [];
-  for (let b = 0; b < 256; b++) if (VAL[b] >= 0) syms.push(b);
-  for (const b0 of syms) {
-    const v0 = VAL[b0];
-    const w0 = v0 < 10 ? 1 : 2;
-    for (const b1 of syms) {
-      const v1 = VAL[b1];
-      const w1 = v1 < 10 ? 1 : 2;
-      const idx = (b0 << 8) | b1;
-      PVAL[idx] = v0 * (w1 === 1 ? 10 : 100) + v1;
-      PWID[idx] = w0 + w1;
+function buildTrans() {
+  const T = new Uint8Array(97 * 256).fill(255);
+  for (let r = 0; r < 97; r++) {
+    const o = r << 8;
+    T[o + 10] = 253; // '\n'
+    T[o + 32] = 254; // space
+    const r10 = (r * 10) % 97;
+    const r100 = (r * 100) % 97;
+    for (let d = 0; d < 10; d++) {
+      let v = r10 + d;
+      if (v >= 97) v -= 97;
+      T[o + 48 + d] = v;
+    }
+    for (let l = 0; l < 26; l++) {
+      let v = r100 + l + 10;
+      if (v >= 194) v -= 194;
+      else if (v >= 97) v -= 97;
+      T[o + 65 + l] = v; // A-Z
+      T[o + 97 + l] = v; // a-z
     }
   }
+  return T;
 }
+const TRANS = buildTrans();
+const SUF_VALID = new Uint8Array([32, 86, 65, 76, 73, 68, 10]); // " VALID\n"
+const SUF_INVALID = new Uint8Array([32, 73, 78, 86, 65, 76, 73, 68, 10]); // " INVALID\n"
 
-let out = Buffer.allocUnsafe(n > 1024 ? n : 1024);
-let o = 0;
-let i = 0;
-
-while (i < n) {
-  if (o + 11 > out.length) {
-    const bigger = Buffer.allocUnsafe(out.length * 2);
-    out.copy(bigger, 0, 0, o);
-    out = bigger;
+function processBuffer(bufIn) {
+  let buf = bufIn;
+  if (buf.length && buf[buf.length - 1] !== 10) {
+    buf = Buffer.concat([buf, Buffer.from([10])]);
   }
-  let cc0 = 88; // 'X'
-  let cc1 = 88;
-  let v0 = 0;
-  let v1 = 0;
-  let d2 = 0;
-  let d3 = 0;
-  let stage = 0; // 0: XX INVALID done, 1: CC INVALID done, 2: scan body
-
-  // Fast head: the common compact "CCdd" opening with no spaces.
-  if (
-    i + 3 < n &&
-    (v0 = VAL[buf[i]]) >= 10 &&
-    (v1 = VAL[buf[i + 1]]) >= 10 &&
-    (d2 = VAL[buf[i + 2]]) >= 0 && d2 <= 9 &&
-    (d3 = VAL[buf[i + 3]]) >= 0 && d3 <= 9
-  ) {
-    cc0 = buf[i] & 0xdf;
-    cc1 = buf[i + 1] & 0xdf;
-    i += 4;
-    stage = 2;
-  } else {
-    // General head: spaces anywhere, every early-exit case.
-    while (i < n && buf[i] === 32) i++;
-    if (i >= n) break;
-    const b = buf[i];
-    if (b === 10) {
-      i++; // empty or spaces-only line: XX INVALID
-    } else if ((v0 = VAL[b]) < 10) {
-      const j = buf.indexOf(10, i); // digit/punct/non-ASCII first
-      i = j < 0 ? n : j + 1;
-    } else {
-      cc0 = b & 0xdf;
-      i++;
-      while (i < n && buf[i] === 32) i++;
-      if (i >= n || buf[i] === 10) {
-        if (i < n) i++;
-        cc0 = 88; // one letter only: XX INVALID
-      } else if ((v1 = VAL[buf[i]]) < 10) {
-        const j = buf.indexOf(10, i); // second char not a letter
-        i = j < 0 ? n : j + 1;
-        cc0 = 88;
-      } else {
-        cc1 = buf[i] & 0xdf;
-        i++;
-        stage = 1; // CC known; INVALID unless the rest proves valid
-        while (i < n && buf[i] === 32) i++;
-        if (i < n && buf[i] !== 10 && (d2 = VAL[buf[i]]) >= 0 && d2 <= 9) {
-          i++;
-          while (i < n && buf[i] === 32) i++;
-          if (i < n && buf[i] !== 10 && (d3 = VAL[buf[i]]) >= 0 && d3 <= 9) {
-            i++;
-            stage = 2;
-          } else if (i < n && buf[i] !== 10) {
-            const j = buf.indexOf(10, i); // letter/punct in check digits
-            i = j < 0 ? n : j + 1;
-          } else if (i < n) i++;
-        } else if (i < n && buf[i] !== 10) {
-          const j = buf.indexOf(10, i);
-          i = j < 0 ? n : j + 1;
-        } else if (i < n) i++;
+  const n = buf.length;
+  const T = TRANS;
+  let out = Buffer.allocUnsafe(n + 16);
+  let o = 0;
+  let i = 0;
+  while (i < n) {
+    let cc0 = 88; // 'X'
+    let cc1 = 88;
+    let valid = 0;
+    let end = -1;
+    const b0 = buf[i];
+    const b1 = buf[i + 1];
+    const b2 = buf[i + 2];
+    const b3 = buf[i + 3];
+    const c0 = b0 | 32; // case fold: only A-Z/a-z land in 97..122
+    const c1 = b1 | 32;
+    if (c0 >= 97 && c0 <= 122 && c1 >= 97 && c1 <= 122 &&
+        b2 >= 48 && b2 <= 57 && b3 >= 48 && b3 <= 57) {
+      // Fast head: CC + check digits with no spaces. A '\n' or space
+      // byte can never pass this class check, so the peek cannot
+      // cross into the next line.
+      cc0 = c0 - 32;
+      cc1 = c1 - 32;
+      const headVal = (((c0 - 87) * 100 + (c1 - 87)) * 10 + (b2 - 48)) * 10 + (b3 - 48);
+      let rem = 0;
+      let j = i + 4;
+      let state = 0; // 0=body filled the limit, 1=space->general, 2=doomed, 3=ended at '\n'
+      const limit = i + 34; // maximum clean length
+      for (; j < limit; j++) {
+        const t = T[(rem << 8) + buf[j]];
+        if (t < 97) rem = t;
+        else if (t === 253) { state = 3; end = j; break; }
+        else if (t === 254) { state = 1; break; }
+        else { state = 2; break; }
       }
-    }
-  }
-
-  let valid = false;
-  if (stage === 2) {
-    let count = 4; // normalized characters so far
-    let acc = 0; // sum of chunk * 10^-offset (mod 97 weights)
-    let off = 0; // expanded digits consumed from the body
-    let illegal = false;
-    while (i < n) {
-      if (i + 1 < n) {
-        const idx = (buf[i] << 8) | buf[i + 1];
-        const w = PWID[idx];
-        if (w !== 0) {
-          // Two pairs at once when they line up.
-          if (i + 3 < n) {
-            const idx2 = (buf[i + 2] << 8) | buf[i + 3];
-            const w2 = PWID[idx2];
-            if (w2 !== 0) {
-              count += 4;
-              if (count > 34) { illegal = true; i += 4; break; }
-              off += w;
-              acc += PVAL[idx] * WINV[off];
-              off += w2;
-              acc += PVAL[idx2] * WINV[off];
-              i += 4;
-              continue;
-            }
-          }
-          count += 2;
-          if (count > 34) { illegal = true; i += 2; break; }
-          off += w;
-          acc += PVAL[idx] * WINV[off];
-          i += 2;
-          continue;
+      if (state === 0) {
+        const b = buf[j];
+        if (b === 10) { state = 3; end = j; }
+        else if (b === 32) state = 1;
+        else state = 2; // 35th clean character / illegal
+      }
+      if (state === 1) {
+        // Space in the body: continue on the general path. The clean
+        // position is j - i (no space seen before this point) and
+        // the remainder carries over unchanged.
+        let pos = j - i;
+        let ok = 1;
+        for (; j < n; j++) {
+          const b = buf[j];
+          if (b === 10) { end = j; break; }
+          if (b === 32) continue;
+          if (pos >= 34) { ok = 0; end = j; while (buf[end] !== 10) end++; break; }
+          const t = T[(rem << 8) + b];
+          if (t < 97) rem = t;
+          else { ok = 0; end = j; while (buf[end] !== 10) end++; break; }
+          pos++;
         }
-      }
-      const b = buf[i++];
-      const v = VAL[b];
-      if (v >= 0) {
-        if (++count > 34) { illegal = true; break; }
-        off += v < 10 ? 1 : 2;
-        acc += v * WINV[off];
-      } else if (b === 32) {
-        continue; // spaces are stripped
-      } else if (b === 10) {
-        break; // end of line
+        if (ok && pos >= 15) valid = ((rem * 1000000 + headVal) % 97 === 1) ? 1 : 0;
+      } else if (state === 2) {
+        end = j; while (buf[end] !== 10) end++;
       } else {
-        illegal = true; // punctuation or a letter outside A-Z
-        break;
+        const pos = j - i;
+        if (pos >= 15) valid = ((rem * 1000000 + headVal) % 97 === 1) ? 1 : 0;
+      }
+    } else if (b0 !== 32 && b0 !== 10 && !(c0 >= 97 && c0 <= 122)) {
+      end = i; while (buf[end] !== 10) end++; // certainly XX from char one
+    } else if (c0 >= 97 && c0 <= 122 && b1 !== 32 && b1 !== 10 &&
+               !((b1 | 32) >= 97 && (b1 | 32) <= 122)) {
+      end = i; while (buf[end] !== 10) end++; // certainly XX from char two
+    } else if (b0 === 10) {
+      end = i; // empty line -> XX INVALID
+    } else {
+      // General path: spaces in the head or any other shape.
+      let pos = 0;
+      let ok = 1;
+      let rem = 0;
+      let h0 = 0;
+      let h1 = 0;
+      let f0 = 0;
+      let f1 = 0;
+      let f2 = 0;
+      let f3 = 0;
+      let j = i;
+      for (; j < n; j++) {
+        const b = buf[j];
+        if (b === 10) { end = j; break; }
+        if (b === 32) continue;
+        if (pos >= 4) {
+          if (pos >= 34) { ok = 0; end = j; while (buf[end] !== 10) end++; break; }
+          const t = T[(rem << 8) + b];
+          if (t < 97) rem = t;
+          else { ok = 0; end = j; while (buf[end] !== 10) end++; break; }
+        } else if (pos < 2) {
+          const c = b | 32;
+          if (c >= 97 && c <= 122) {
+            if (pos === 0) { cc0 = c - 32; h0 = 1; f0 = c - 87; }
+            else { cc1 = c - 32; h1 = 1; f1 = c - 87; }
+          } else { ok = 0; end = j; while (buf[end] !== 10) end++; break; }
+        } else {
+          if (b >= 48 && b <= 57) {
+            if (pos === 2) f2 = b - 48;
+            else f3 = b - 48;
+          } else { ok = 0; end = j; while (buf[end] !== 10) end++; break; }
+        }
+        pos++;
+      }
+      if (!(h0 && h1)) { cc0 = 88; cc1 = 88; }
+      if (ok && pos >= 15) {
+        const headVal = (((f0 * 100 + f1) * 10 + f2) * 10 + f3);
+        valid = ((rem * 1000000 + headVal) % 97 === 1) ? 1 : 0;
       }
     }
-    if (illegal) {
-      const j = buf.indexOf(10, i);
-      i = j < 0 ? n : j + 1;
-    } else if (count >= 15) {
-      // Append the first four characters (6 expanded digits) at the
-      // end: (acc + head * 10^-(off+6)) * 10^(off+6) is congruent to
-      // acc * 10^(off+6) + head (mod 97), the rearranged number.
-      const head = ((v0 * 100 + v1) * 10 + d2) * 10 + d3;
-      valid = (acc * POW10[off + 6] + head) % 97 === 1;
+    if (o + 11 > out.length) {
+      const bigger = Buffer.allocUnsafe(out.length * 2);
+      out.copy(bigger);
+      out = bigger;
     }
+    out[o] = cc0;
+    out[o + 1] = cc1;
+    if (valid) { out.set(SUF_VALID, o + 2); o += 9; }
+    else { out.set(SUF_INVALID, o + 2); o += 11; }
+    i = end + 1;
   }
-
-  out[o++] = cc0;
-  out[o++] = cc1;
-  out[o++] = 32;
-  if (valid) {
-    out[o++] = 86; out[o++] = 65; out[o++] = 76; out[o++] = 73;
-    out[o++] = 68; out[o++] = 10;
-  } else {
-    out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65;
-    out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
-  }
+  return out.subarray(0, o);
 }
 
-const outName = name.endsWith('.in') ? name.slice(0, -3) + '.out' : name + '.out';
-writeFileSync(outDir + '/' + outName, out.subarray(0, o));
+const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+mkdirSync(outputDir, { recursive: true });
+const names = readdirSync(inputDir).filter((name) => name.endsWith('.in')).sort();
+for (const name of names) {
+  const data = readFileSync(join(inputDir, name));
+  writeFileSync(join(outputDir, name.slice(0, -3) + '.out'), processBuffer(data));
+}
